@@ -61,7 +61,8 @@ clean:
 
 else
 
-DEPENDS := $(OFILES:.o=.d)
+export LD	:= $(CXX)
+DEPENDS		:= $(OFILES:.o=.d)
 
 $(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
 $(OUTPUT).elf: $(OFILES)
