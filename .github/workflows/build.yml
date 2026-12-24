@@ -14,9 +14,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install SDL2 for Switch
-        run: dkp-pacman -Syu --noconfirm switch-sdl2
-
       - name: Compile NRO and NSO
         run: make
 
