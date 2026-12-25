@@ -465,20 +465,33 @@ void award_zombie_kill(WeaponSlot *curSlot, const WeaponDef *curWpn) {
 int main(int argc, char *argv[]) {
     srand(time(NULL));
 
+    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
+        return 1;
+    }
+
+    SDL_Window *window = SDL_CreateWindow("CityDeadNX", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720, SDL_WINDOW_FULLSCREEN);
+    if (!window) {
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!renderer) {
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_Texture *screenTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, SCREEN_W, SCREEN_H);
+    Uint32 *pixels = malloc(SCREEN_W * SCREEN_H * sizeof(Uint32));
+    if (!screenTex || !pixels) {
+        return 1;
+    }
+
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
 
-    SDL_Init(SDL_INIT_VIDEO);
-    SDL_Window *window = SDL_CreateWindow("CityDeadNX", 0, 0, 1280, 720, 0);
-    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    SDL_Texture *screenTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, SCREEN_W, SCREEN_H);
-    Uint32 *pixels = malloc(SCREEN_W * SCREEN_H * sizeof(Uint32));
-
-    generate_textures();
-    reset_player_run();
-    show_loading_screen(renderer, level);
-    generate_city_level(level);
 
     Uint32 lastTick = SDL_GetTicks();
 
