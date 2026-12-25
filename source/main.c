@@ -4,15 +4,21 @@
 #include <math.h>
 #include <time.h>
 #include <switch.h>
-#include <SDL2/SDL.h>
 
-#define SCREEN_W 640
-#define SCREEN_H 360
+#define SCREEN_W 1280
+#define SCREEN_H 720
+#define RENDER_W 640
+#define RENDER_H 360
 #define MAP_W 24
 #define MAP_H 24
 #define TEX_SIZE 32
 #define MAX_ZOMBIES 64
 #define MAX_PROPS 64
+
+#define RGBA8(r,g,b) (((Uint32)(r)) | ((Uint32)(g) << 8) | ((Uint32)(b) << 16) | (0xFFU << 24))
+
+typedef uint32_t Uint32;
+typedef uint8_t Uint8;
 
 typedef struct {
     const char *name;
@@ -43,33 +49,14 @@ const WeaponDef WEAPONS[NUM_WEAPONS] = {
     {"RAILGUN",    450, 1, 0.001, 0.90, 2.0, 4,   32,  0, 1, 40,  190, 235}
 };
 
-typedef struct {
-    int id;
-    int clip;
-    int reserve;
-} WeaponSlot;
-
-typedef struct {
-    double x, y;
-    int type;
-    int weaponOffer;
-    int cost;
-    double timer;
-} Prop;
-
-typedef struct {
-    double x, y;
-    int variant;
-    int hp, maxHp;
-    double speed;
-    int alive;
-    int hurtTimer;
-    double attackCooldown;
-} Zombie;
+typedef struct { int id, clip, reserve; } WeaponSlot;
+typedef struct { double x, y; int type, weaponOffer, cost; double timer; } Prop;
+typedef struct { double x, y; int variant, hp, maxHp; double speed; int alive, hurtTimer; double attackCooldown; } Zombie;
 
 int worldMap[MAP_W][MAP_H];
 Uint32 textures[5][TEX_SIZE * TEX_SIZE];
-double zBuffer[SCREEN_W];
+double zBuffer[RENDER_W];
+Uint32 lowResBuf[RENDER_W * RENDER_H];
 
 Zombie zombies[MAX_ZOMBIES];
 Prop props[MAX_PROPS];
@@ -79,17 +66,48 @@ double posX, posY, dirX, dirY, planeX, planeY;
 double startDistToExit = 20.0;
 double hp = 100.0, maxHp = 100.0, armor = 25.0, maxArmor = 100.0;
 double regenDelay = 0.0;
-int cash = 200;
-int level = 1;
-int boughtWeaponThisLevel = 0;
+int cash = 200, level = 1, boughtWeaponThisLevel = 0;
 
 WeaponSlot slots[2];
 int activeSlot = 0;
-double fireCooldown = 0.0, reloadTimer = 0.0;
-double dropNotifyTimer = 0.0;
+double fireCooldown = 0.0, reloadTimer = 0.0, dropNotifyTimer = 0.0;
 int muzzleFlash = 0, hurtFlash = 0, explosionFlash = 0;
 int beamEffect = 0, beamColorType = 0;
 double weaponBob = 0.0;
+
+Uint32 *fbPtr = NULL;
+u32 fbStride = 0;
+
+void fill_rect(int x, int y, int w, int h, Uint32 col) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > SCREEN_W) w = SCREEN_W - x;
+    if (y + h > SCREEN_H) h = SCREEN_H - y;
+    for (int row = y; row < y + h; row++) {
+        Uint32 *dst = &fbPtr[row * fbStride + x];
+        for (int c = 0; c < w; c++) dst[c] = col;
+    }
+}
+
+void draw_line(int x0, int y0, int x1, int y1, Uint32 col) {
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy, e2;
+    while (1) {
+        if (x0 >= 0 && x0 < SCREEN_W && y0 >= 0 && y0 < SCREEN_H) fbPtr[y0 * fbStride + x0] = col;
+        if (x0 == x1 && y0 == y1) break;
+        e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+void draw_rect_outline(int x, int y, int w, int h, int thick, Uint32 col) {
+    fill_rect(x, y, w, thick, col);
+    fill_rect(x, y + h - thick, w, thick, col);
+    fill_rect(x, y, thick, h, col);
+    fill_rect(x + w - thick, y, thick, h, col);
+}
 
 const Uint8 FONT5X7[][5] = {
     {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46},
@@ -123,16 +141,15 @@ int glyph_index(char c) {
     }
 }
 
-void draw_text(SDL_Renderer *r, int x, int y, int scale, const char *str) {
+void draw_text(int x, int y, int scale, const char *str, Uint32 col) {
     for (int i = 0; str[i]; i++) {
         int idx = glyph_index(str[i]);
         if (idx >= 0) {
-            for (int col = 0; col < 5; col++) {
-                Uint8 bits = FONT5X7[idx][col];
+            for (int colIdx = 0; colIdx < 5; colIdx++) {
+                Uint8 bits = FONT5X7[idx][colIdx];
                 for (int row = 0; row < 7; row++) {
                     if (bits & (1 << row)) {
-                        SDL_Rect px = { x + (col * scale), y + (row * scale), scale, scale };
-                        SDL_RenderFillRect(r, &px);
+                        fill_rect(x + (colIdx * scale), y + (row * scale), scale, scale, col);
                     }
                 }
             }
@@ -144,28 +161,29 @@ void draw_text(SDL_Renderer *r, int x, int y, int scale, const char *str) {
 void generate_textures() {
     for (int y = 0; y < TEX_SIZE; y++) {
         for (int x = 0; x < TEX_SIZE; x++) {
-            Uint32 c1 = ((x % 8 == 0) || (y % 8 == 0)) ? 0xFF282C34 : 0xFF3E4451;
+            Uint32 c1 = ((x % 8 == 0) || (y % 8 == 0)) ? RGBA8(40,44,52) : RGBA8(62,68,81);
             if ((x >= 6 && x <= 25) && ((y >= 5 && y <= 12) || (y >= 19 && y <= 26))) {
-                c1 = 0xFF141820;
-                if ((y == 7 || y == 10 || y == 21 || y == 24) && (x % 2 == 0)) c1 = 0xFF7A5230;
+                c1 = RGBA8(20,24,32);
+                if ((y == 7 || y == 10 || y == 21 || y == 24) && (x % 2 == 0)) c1 = RGBA8(122,82,48);
             }
             textures[1][y * TEX_SIZE + x] = c1;
 
-            Uint32 c2 = ((y % 4 == 0) || ((x + (y / 4) * 4) % 8 == 0)) ? 0xFF4A2520 : 0xFF6E352C;
+            Uint32 c2 = ((y % 4 == 0) || ((x + (y / 4) * 4) % 8 == 0)) ? RGBA8(74,37,32) : RGBA8(110,53,44);
             if ((x >= 8 && x <= 23) && (y >= 8 && y <= 23)) {
-                c2 = ((x + y) % 5 == 0) ? 0xFF5C768D : 0xFF181A1F;
+                c2 = ((x + y) % 5 == 0) ? RGBA8(92,118,141) : RGBA8(24,26,31);
             }
             textures[2][y * TEX_SIZE + x] = c2;
 
-            Uint32 c3 = ((x + y * 3) % 7 == 0) ? 0xFF424548 : 0xFF55595C;
+            Uint32 c3 = ((x + y * 3) % 7 == 0) ? RGBA8(66,69,72) : RGBA8(85,89,92);
             textures[3][y * TEX_SIZE + x] = c3;
 
-            Uint32 c4 = (x < 3 || x > 28 || y < 3) ? 0xFF228B22 : 0xFF1B4D3E;
-            if (x > 12 && x < 19 && y > 10 && y < 22) c4 = 0xFF32CD32;
+            Uint32 c4 = (x < 3 || x > 28 || y < 3) ? RGBA8(34,139,34) : RGBA8(27,77,62);
+            if (x > 12 && x < 19 && y > 10 && y < 22) c4 = RGBA8(50,205,50);
             textures[4][y * TEX_SIZE + x] = c4;
         }
     }
 }
+
 
 void generate_city_level(int lvl) {
     memset(worldMap, 0, sizeof(worldMap));
@@ -251,19 +269,10 @@ void generate_city_level(int lvl) {
                 double baseSpd = 1.15 + (lvl * 0.08);
                 if (baseSpd > 2.5) baseSpd = 2.5;
 
-                if (z.variant == 0) {
-                    z.maxHp = baseHp;
-                    z.speed = baseSpd;
-                } else if (z.variant == 1) {
-                    z.maxHp = (int)(baseHp * 1.25);
-                    z.speed = baseSpd * 1.1;
-                } else if (z.variant == 2) {
-                    z.maxHp = (int)(baseHp * 0.85);
-                    z.speed = baseSpd * 1.45;
-                } else {
-                    z.maxHp = (int)(baseHp * 2.4);
-                    z.speed = baseSpd * 0.75;
-                }
+                if (z.variant == 0) { z.maxHp = baseHp; z.speed = baseSpd; }
+                else if (z.variant == 1) { z.maxHp = (int)(baseHp * 1.25); z.speed = baseSpd * 1.1; }
+                else if (z.variant == 2) { z.maxHp = (int)(baseHp * 0.85); z.speed = baseSpd * 1.45; }
+                else { z.maxHp = (int)(baseHp * 2.4); z.speed = baseSpd * 0.75; }
 
                 z.hp = z.maxHp;
                 z.alive = 1;
@@ -276,167 +285,140 @@ void generate_city_level(int lvl) {
     }
 }
 
-void show_loading_screen(SDL_Renderer *renderer, int nextLvl) {
-    SDL_SetRenderDrawColor(renderer, 12, 14, 18, 255);
-    SDL_RenderClear(renderer);
-
-    char buf[32];
-    snprintf(buf, sizeof(buf), "SECTOR %d", nextLvl);
-    SDL_SetRenderDrawColor(renderer, 230, 235, 240, 255);
-    draw_text(renderer, 640 - 95, 300, 4, buf);
-
-    SDL_Rect barBg = { 640 - 160, 355, 320, 18 };
-    SDL_SetRenderDrawColor(renderer, 45, 50, 60, 255);
-    SDL_RenderFillRect(renderer, &barBg);
-
-    for (int p = 0; p <= 320; p += 32) {
-        SDL_Rect fill = { 640 - 160, 355, p, 18 };
-        SDL_SetRenderDrawColor(renderer, 50, 220, 110, 255);
-        SDL_RenderFillRect(renderer, &fill);
-        SDL_RenderPresent(renderer);
-        SDL_Delay(22);
-    }
-}
-
-void draw_ww2_zombie(Uint32 *pixels, int stripe, int drawStartY, int drawEndY, int spriteHeight, double u, int variant, int hurt) {
+void draw_ww2_zombie(int stripe, int drawStartY, int drawEndY, int spriteHeight, double u, int variant, int hurt) {
     for (int y = drawStartY; y < drawEndY; y++) {
-        if (y < 0 || y >= SCREEN_H) continue;
+        if (y < 0 || y >= RENDER_H) continue;
         double v = (double)(y - drawStartY) / spriteHeight;
         Uint32 col = 0;
 
         if (variant == 0) {
-            // WW2 INFANTRY GRUNT (Stahlhelm + Feldgrau Tunic)
             if (v > 0.10 && v < 0.20 && u > 0.34 && u < 0.66) {
-                col = hurt ? 0xFFFFFFFF : 0xFF3E483E;
-                if (v > 0.17 && u > 0.32 && u < 0.68) col = 0xFF2D352D;
+                col = hurt ? RGBA8(255,255,255) : RGBA8(62,72,62);
+                if (v > 0.17 && u > 0.32 && u < 0.68) col = RGBA8(45,53,45);
             } else if (v >= 0.20 && v < 0.31 && u > 0.39 && u < 0.61) {
-                col = hurt ? 0xFFFFFFFF : 0xFF56734D;
-                if (v > 0.22 && v < 0.25 && ((u > 0.42 && u < 0.47) || (u > 0.53 && u < 0.58)))
-                    col = 0xFFFF2222;
+                col = hurt ? RGBA8(255,255,255) : RGBA8(86,115,77);
+                if (v > 0.22 && v < 0.25 && ((u > 0.42 && u < 0.47) || (u > 0.53 && u < 0.58))) col = RGBA8(255,34,34);
             } else if (v >= 0.31 && v < 0.72 && u > 0.30 && u < 0.70) {
-                col = hurt ? 0xFFFF8888 : 0xFF4B5749;
-                if (v > 0.50 && v < 0.55) col = 0xFF1D1F21;
-                if (u > 0.48 && u < 0.52) col = 0xFF8A9488;
+                col = hurt ? RGBA8(255,136,136) : RGBA8(75,87,73);
+                if (v > 0.50 && v < 0.55) col = RGBA8(29,31,33);
+                if (u > 0.48 && u < 0.52) col = RGBA8(138,148,136);
             } else if (v >= 0.72 && v < 0.98 && ((u > 0.33 && u < 0.47) || (u > 0.53 && u < 0.67))) {
-                col = (v > 0.85) ? 0xFF18181A : 0xFF3B443A;
+                col = (v > 0.85) ? RGBA8(24,24,26) : RGBA8(59,68,58);
             }
         } else if (variant == 1) {
-            // WW2 OFFICER (Peaked Cap + Dark Trenchcoat + Red Armband)
             if (v > 0.08 && v < 0.19 && u > 0.33 && u < 0.67) {
-                col = hurt ? 0xFFFFFFFF : 0xFF26292E;
-                if (v > 0.15 && v < 0.17 && u > 0.46 && u < 0.54) col = 0xFFD8D8D8;
-                if (v >= 0.17) col = 0xFF111214;
+                col = hurt ? RGBA8(255,255,255) : RGBA8(38,41,46);
+                if (v > 0.15 && v < 0.17 && u > 0.46 && u < 0.54) col = RGBA8(216,216,216);
+                if (v >= 0.17) col = RGBA8(17,18,20);
             } else if (v >= 0.19 && v < 0.30 && u > 0.39 && u < 0.61) {
-                col = hurt ? 0xFFFFFFFF : 0xFF637A58;
-                if (v > 0.22 && v < 0.25 && ((u > 0.42 && u < 0.47) || (u > 0.53 && u < 0.58)))
-                    col = 0xFFFF3300;
+                col = hurt ? RGBA8(255,255,255) : RGBA8(99,122,88);
+                if (v > 0.22 && v < 0.25 && ((u > 0.42 && u < 0.47) || (u > 0.53 && u < 0.58))) col = RGBA8(255,51,0);
             } else if (v >= 0.30 && v < 0.82 && u > 0.28 && u < 0.72) {
-                col = hurt ? 0xFFFF8888 : 0xFF2A2E33;
-                if (u > 0.46 && u < 0.54 && v < 0.46) col = 0xFF8B1E1E;
-                if (u > 0.28 && u < 0.35 && v > 0.42 && v < 0.50) col = 0xFFCC2222;
+                col = hurt ? RGBA8(255,136,136) : RGBA8(42,46,51);
+                if (u > 0.46 && u < 0.54 && v < 0.46) col = RGBA8(139,30,30);
+                if (u > 0.28 && u < 0.35 && v > 0.42 && v < 0.50) col = RGBA8(204,34,34);
             } else if (v >= 0.82 && v < 0.98 && ((u > 0.34 && u < 0.47) || (u > 0.53 && u < 0.66))) {
-                col = 0xFF141517;
+                col = RGBA8(20,21,23);
             }
         } else if (variant == 2) {
-            // TRENCH GAS-MASK RUNNER (Brass Goggles + Filter Canister)
             if (v > 0.15 && v < 0.33 && u > 0.37 && u < 0.63) {
-                col = hurt ? 0xFFFFFFFF : 0xFF3A3C38;
-                if (v > 0.21 && v < 0.26 && ((u > 0.40 && u < 0.48) || (u > 0.52 && u < 0.60)))
-                    col = 0xFFFFAA00;
-                if (v >= 0.27 && u > 0.45 && u < 0.55)
-                    col = 0xFF5C635A;
+                col = hurt ? RGBA8(255,255,255) : RGBA8(58,60,56);
+                if (v > 0.21 && v < 0.26 && ((u > 0.40 && u < 0.48) || (u > 0.52 && u < 0.60))) col = RGBA8(255,170,0);
+                if (v >= 0.27 && u > 0.45 && u < 0.55) col = RGBA8(92,99,90);
             } else if (v >= 0.33 && v < 0.70 && u > 0.26 && u < 0.74) {
-                col = hurt ? 0xFFFF8888 : 0xFF4D473B;
-                if ((u > 0.36 && u < 0.40) || (u > 0.60 && u < 0.64)) col = 0xFF292620;
+                col = hurt ? RGBA8(255,136,136) : RGBA8(77,71,59);
+                if ((u > 0.36 && u < 0.40) || (u > 0.60 && u < 0.64)) col = RGBA8(41,38,32);
             } else if (v >= 0.70 && v < 0.98 && ((u > 0.31 && u < 0.46) || (u > 0.54 && u < 0.69))) {
-                col = 0xFF2B2823;
+                col = RGBA8(43,40,35);
             }
         } else {
-            // ARMORED WW2 JUGGERNAUT (Steel Visor + Riveted Breastplate)
             if (v > 0.08 && v < 0.28 && u > 0.32 && u < 0.68) {
-                col = hurt ? 0xFFFFFFFF : 0xFF4A5058;
-                if (v > 0.18 && v < 0.22 && u > 0.38 && u < 0.62)
-                    col = 0xFFFF2A2A;
+                col = hurt ? RGBA8(255,255,255) : RGBA8(74,80,88);
+                if (v > 0.18 && v < 0.22 && u > 0.38 && u < 0.62) col = RGBA8(255,42,42);
             } else if (v >= 0.28 && v < 0.75 && u > 0.22 && u < 0.78) {
-                col = hurt ? 0xFFFF9999 : 0xFF59616B;
-                if ((u > 0.26 && u < 0.30) || (u > 0.70 && u < 0.74)) col = 0xFF8C96A4;
-                if (v > 0.48 && v < 0.54) col = 0xFF22252A;
+                col = hurt ? RGBA8(255,153,153) : RGBA8(89,97,107);
+                if ((u > 0.26 && u < 0.30) || (u > 0.70 && u < 0.74)) col = RGBA8(140,150,164);
+                if (v > 0.48 && v < 0.54) col = RGBA8(34,37,42);
             } else if (v >= 0.75 && v < 0.98 && ((u > 0.28 && u < 0.46) || (u > 0.54 && u < 0.72))) {
-                col = 0xFF2E333A;
+                col = RGBA8(46,51,58);
             }
         }
-
-        if (col != 0) pixels[y * SCREEN_W + stripe] = col;
+        if (col != 0) lowResBuf[y * RENDER_W + stripe] = col;
     }
 }
 
-void draw_billboard(Uint32 *pixels, double sx, double sy, int kind, int subType, int hurt, Uint32 tick) {
+void draw_billboard(double sx, double sy, int kind, int subType, int hurt, u64 tick) {
     double spriteX = sx - posX;
     double spriteY = sy - posY;
     double invDet = 1.0 / (planeX * dirY - dirX * planeY);
     double transformX = invDet * (dirY * spriteX - dirX * spriteY);
     double transformY = invDet * (-planeY * spriteX + planeX * spriteY);
-
     if (transformY <= 0.2) return;
 
-    int spriteScreenX = (int)((SCREEN_W / 2) * (1 + transformX / transformY));
-    int spriteHeight = abs((int)(SCREEN_H / transformY));
+    int spriteScreenX = (int)((RENDER_W / 2) * (1 + transformX / transformY));
+    int spriteHeight = abs((int)(RENDER_H / transformY));
     int spriteWidth = spriteHeight;
 
-    int drawStartY = -spriteHeight / 2 + SCREEN_H / 2;
-    int drawEndY = spriteHeight / 2 + SCREEN_H / 2;
+    int drawStartY = -spriteHeight / 2 + RENDER_H / 2;
+    int drawEndY = spriteHeight / 2 + RENDER_H / 2;
     int drawStartX = -spriteWidth / 2 + spriteScreenX;
     int drawEndX = spriteWidth / 2 + spriteScreenX;
 
     for (int stripe = drawStartX; stripe < drawEndX; stripe++) {
-        if (stripe < 0 || stripe >= SCREEN_W || transformY >= zBuffer[stripe]) continue;
+        if (stripe < 0 || stripe >= RENDER_W || transformY >= zBuffer[stripe]) continue;
         double u = (double)(stripe - drawStartX) / spriteWidth;
-
-        if (kind == 0) {
-            draw_ww2_zombie(pixels, stripe, drawStartY, drawEndY, spriteHeight, u, subType, hurt);
-            continue;
-        }
+        if (kind == 0) { draw_ww2_zombie(stripe, drawStartY, drawEndY, spriteHeight, u, subType, hurt); continue; }
 
         for (int y = drawStartY; y < drawEndY; y++) {
-            if (y < 0 || y >= SCREEN_H) continue;
+            if (y < 0 || y >= RENDER_H) continue;
             double v = (double)(y - drawStartY) / spriteHeight;
             Uint32 col = 0;
 
             if (kind == 1) {
                 if (v > 0.58 && v < 0.95 && u > 0.12 && u < 0.88) {
-                    col = (v < 0.72 && u > 0.25 && u < 0.75) ? 0xFF2B2D30 : 0xFF4A2518;
-                    if (v > 0.82 && ((u > 0.20 && u < 0.34) || (u > 0.66 && u < 0.80))) col = 0xFF111111;
+                    col = (v < 0.72 && u > 0.25 && u < 0.75) ? RGBA8(43,45,48) : RGBA8(74,37,24);
+                    if (v > 0.82 && ((u > 0.20 && u < 0.34) || (u > 0.66 && u < 0.80))) col = RGBA8(17,17,17);
                 } else if (v > 0.28 && v <= 0.62 && u > 0.28 && u < 0.72) {
                     double flicker = sin((u * 12.0) + (tick * 0.015)) * 0.12;
-                    if (v > 0.38 + flicker) col = (v > 0.48) ? 0xFFFFCC00 : 0xFFFF4500;
+                    if (v > 0.38 + flicker) col = (v > 0.48) ? RGBA8(255,204,0) : RGBA8(255,69,0);
                 }
             } else if (kind == 2) {
-                if (u > 0.42 && u < 0.58 && v > 0.05 && v < 0.95) {
-                    col = ((tick / 120) % 2 == 0) ? 0xFF39FF14 : 0xFF00CC44;
-                }
+                if (u > 0.42 && u < 0.58 && v > 0.05 && v < 0.95) col = ((tick / 120) % 2 == 0) ? RGBA8(57,255,20) : RGBA8(0,204,68);
             } else if (kind == 3 || kind == 4) {
-                if (v > 0.62 && v < 0.96 && u > 0.20 && u < 0.80) {
-                    col = (v < 0.68) ? 0xFF9E6B3B : 0xFF6B4423;
-                } else if (!boughtWeaponThisLevel && v > 0.42 && v < 0.54 && u > 0.24 && u < 0.76) {
-                    col = (kind == 3) ? 0xFF00E5FF : 0xFFFFB300;
-                }
+                if (v > 0.62 && v < 0.96 && u > 0.20 && u < 0.80) col = (v < 0.68) ? RGBA8(158,107,59) : RGBA8(107,68,35);
+                else if (!boughtWeaponThisLevel && v > 0.42 && v < 0.54 && u > 0.24 && u < 0.76) col = (kind == 3) ? RGBA8(0,229,255) : RGBA8(255,179,0);
             } else if (kind == 5) {
-                if (v > 0.62 && v < 0.96 && u > 0.24 && u < 0.76) {
-                    col = 0xFF3A4A5A;
-                } else if (v > 0.36 && v < 0.58 && u > 0.36 && u < 0.64) {
-                    col = 0xFF40A9FF;
-                    if ((u > 0.46 && u < 0.54) || (v > 0.44 && v < 0.50)) col = 0xFFFFFFFF;
+                if (v > 0.62 && v < 0.96 && u > 0.24 && u < 0.76) col = RGBA8(58,74,90);
+                else if (v > 0.36 && v < 0.58 && u > 0.36 && u < 0.64) {
+                    col = RGBA8(64,169,255);
+                    if ((u > 0.46 && u < 0.54) || (v > 0.44 && v < 0.50)) col = RGBA8(255,255,255);
                 }
             } else if (kind == 6) {
-                double dx = u - 0.5, dy = v - 0.55;
-                double r = hypot(dx, dy);
-                if (r < 0.38) {
-                    col = (r < 0.18) ? 0xFFFFFFAA : ((r < 0.28) ? 0xFFFF8800 : 0xFFFF3300);
-                }
+                double r = hypot(u - 0.5, v - 0.55);
+                if (r < 0.38) col = (r < 0.18) ? RGBA8(255,255,170) : ((r < 0.28) ? RGBA8(255,136,0) : RGBA8(255,51,0));
             }
-
-            if (col != 0) pixels[y * SCREEN_W + stripe] = col;
+            if (col != 0) lowResBuf[y * RENDER_W + stripe] = col;
         }
+    }
+}
+
+
+void show_loading_screen(Framebuffer *fb, int nextLvl) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "SECTOR %d", nextLvl);
+
+    for (int p = 0; p <= 320; p += 32) {
+        u32 strideBytes;
+        fbPtr = (Uint32*)framebufferBegin(fb, &strideBytes);
+        fbStride = strideBytes / sizeof(Uint32);
+
+        fill_rect(0, 0, SCREEN_W, SCREEN_H, RGBA8(12, 14, 18));
+        draw_text(640 - 95, 300, 4, buf, RGBA8(230, 235, 240));
+        fill_rect(640 - 160, 355, 320, 18, RGBA8(45, 50, 60));
+        fill_rect(640 - 160, 355, p, 18, RGBA8(50, 220, 110));
+
+        framebufferEnd(fb);
+        svcSleepThread(22000000ULL);
     }
 }
 
@@ -465,41 +447,29 @@ void award_zombie_kill(WeaponSlot *curSlot, const WeaponDef *curWpn) {
 int main(int argc, char *argv[]) {
     srand(time(NULL));
 
-    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
-        return 1;
-    }
-
-    SDL_Window *window = SDL_CreateWindow("CityDeadNX", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720, SDL_WINDOW_FULLSCREEN);
-    if (!window) {
-        SDL_Quit();
-        return 1;
-    }
-
-    SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!renderer) {
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
-    }
-
-    SDL_Texture *screenTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, SCREEN_W, SCREEN_H);
-    Uint32 *pixels = malloc(SCREEN_W * SCREEN_H * sizeof(Uint32));
-    if (!screenTex || !pixels) {
-        return 1;
-    }
-
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
 
+    NWindow *win = nwindowGetDefault();
+    Framebuffer fb;
+    framebufferCreate(&fb, win, SCREEN_W, SCREEN_H, PIXEL_FORMAT_RGBA_8888, 2);
+    framebufferMakeLinear(&fb);
 
-    Uint32 lastTick = SDL_GetTicks();
+    generate_textures();
+    reset_player_run();
+    show_loading_screen(&fb, level);
+    generate_city_level(level);
+
+    u64 lastTick = armGetSystemTick();
+    u64 freq = armGetSystemTickFreq();
 
     while (appletMainLoop()) {
-        Uint32 now = SDL_GetTicks();
-        double dt = (now - lastTick) / 1000.0;
+        u64 nowTick = armGetSystemTick();
+        double dt = (double)(nowTick - lastTick) / (double)freq;
         if (dt > 0.05) dt = 0.05;
-        lastTick = now;
+        lastTick = nowTick;
+        u64 nowMs = (nowTick * 1000ULL) / freq;
 
         padUpdate(&pad);
         u64 kDown = padGetButtonsDown(&pad);
@@ -734,7 +704,7 @@ int main(int argc, char *argv[]) {
 
         if (hp <= 0.0) {
             reset_player_run();
-            show_loading_screen(renderer, level);
+            show_loading_screen(&fb, level);
             generate_city_level(level);
             continue;
         }
@@ -742,18 +712,19 @@ int main(int argc, char *argv[]) {
         double distToExit = hypot((MAP_W - 3.5) - posX, (MAP_H - 3.5) - posY);
         if (distToExit < 1.35) {
             level++;
-            show_loading_screen(renderer, level);
+            show_loading_screen(&fb, level);
             generate_city_level(level);
             continue;
         }
 
-        for (int y = 0; y < SCREEN_H; y++) {
-            Uint32 rowCol = (y < SCREEN_H / 2) ? 0xFF151922 : 0xFF26282C;
-            for (int x = 0; x < SCREEN_W; x++) pixels[y * SCREEN_W + x] = rowCol;
+        // Render 3D Scene into 640x360 lowResBuf
+        for (int y = 0; y < RENDER_H; y++) {
+            Uint32 rowCol = (y < RENDER_H / 2) ? RGBA8(21, 25, 34) : RGBA8(38, 40, 44);
+            for (int x = 0; x < RENDER_W; x++) lowResBuf[y * RENDER_W + x] = rowCol;
         }
 
-        for (int x = 0; x < SCREEN_W; x++) {
-            double cameraX = 2.0 * x / (double)SCREEN_W - 1.0;
+        for (int x = 0; x < RENDER_W; x++) {
+            double cameraX = 2.0 * x / (double)RENDER_W - 1.0;
             double rayDirX = dirX + planeX * cameraX;
             double rayDirY = dirY + planeY * cameraX;
 
@@ -780,13 +751,13 @@ int main(int argc, char *argv[]) {
             if (perpWallDist < 0.05) perpWallDist = 0.05;
             zBuffer[x] = perpWallDist;
 
-            int lineHeight = (int)(SCREEN_H / perpWallDist);
+            int lineHeight = (int)(RENDER_H / perpWallDist);
             int wallType = worldMap[mapX][mapY];
             int tallMult = (wallType == 1 || wallType == 2) ? 2 : 1;
-            int drawStart = -lineHeight * tallMult + SCREEN_H / 2;
-            int drawEnd = lineHeight / 2 + SCREEN_H / 2;
+            int drawStart = -lineHeight * tallMult + RENDER_H / 2;
+            int drawEnd = lineHeight / 2 + RENDER_H / 2;
             if (drawStart < 0) drawStart = 0;
-            if (drawEnd >= SCREEN_H) drawEnd = SCREEN_H - 1;
+            if (drawEnd >= RENDER_H) drawEnd = RENDER_H - 1;
 
             double wallX = (side == 0) ? (posY + perpWallDist * rayDirY) : (posX + perpWallDist * rayDirX);
             wallX -= floor(wallX);
@@ -795,14 +766,14 @@ int main(int argc, char *argv[]) {
             if (texX >= TEX_SIZE) texX = TEX_SIZE - 1;
 
             double step = (double)TEX_SIZE / (lineHeight * tallMult);
-            double texPos = (drawStart - SCREEN_H / 2 + lineHeight * tallMult) * step;
+            double texPos = (drawStart - RENDER_H / 2 + lineHeight * tallMult) * step;
 
             for (int y = drawStart; y <= drawEnd; y++) {
                 int texY = ((int)texPos) & (TEX_SIZE - 1);
                 texPos += step;
                 Uint32 color = textures[wallType][TEX_SIZE * texY + texX];
-                if (side == 1) color = (color >> 1) & 0xFF7F7F7F;
-                pixels[y * SCREEN_W + x] = color;
+                if (side == 1) color = ((color >> 1) & 0x007F7F7F) | 0xFF000000;
+                lowResBuf[y * RENDER_W + x] = color;
             }
         }
 
@@ -813,95 +784,85 @@ int main(int argc, char *argv[]) {
             else if (props[i].type == 3) k = 4;
             else if (props[i].type == 4) k = 5;
             else if (props[i].type == 5) k = 6;
-            draw_billboard(pixels, props[i].x, props[i].y, k, 0, 0, now);
+            draw_billboard(props[i].x, props[i].y, k, 0, 0, nowMs);
         }
         for (int i = 0; i < numZombies; i++) {
             if (zombies[i].alive) {
-                draw_billboard(pixels, zombies[i].x, zombies[i].y, 0, zombies[i].variant, zombies[i].hurtTimer > 0, now);
+                draw_billboard(zombies[i].x, zombies[i].y, 0, zombies[i].variant, zombies[i].hurtTimer > 0, nowMs);
             }
         }
 
-        SDL_UpdateTexture(screenTex, NULL, pixels, SCREEN_W * sizeof(Uint32));
-        SDL_RenderCopy(renderer, screenTex, NULL, NULL);
+        // Begin Hardware Framebuffer Presentation (Upscale 640x360 -> 1280x720)
+        u32 strideBytes;
+        fbPtr = (Uint32*)framebufferBegin(&fb, &strideBytes);
+        fbStride = strideBytes / sizeof(Uint32);
 
+        for (int y = 0; y < RENDER_H; y++) {
+            Uint32 *src = &lowResBuf[y * RENDER_W];
+            Uint32 *dst0 = &fbPtr[(y * 2) * fbStride];
+            Uint32 *dst1 = &fbPtr[(y * 2 + 1) * fbStride];
+            for (int x = 0; x < RENDER_W; x++) {
+                Uint32 px = src[x];
+                dst0[x * 2] = px; dst0[x * 2 + 1] = px;
+                dst1[x * 2] = px; dst1[x * 2 + 1] = px;
+            }
+        }
+
+        // Signature Gun Beam & Tracer Effects
         int bobX = (int)(cos(weaponBob) * 14.0);
         int bobY = (int)(fabs(sin(weaponBob)) * 12.0) + (muzzleFlash * 16);
 
         if (beamEffect > 0) {
             if (beamColorType == 10) {
-                SDL_SetRenderDrawColor(renderer, 0, 220, 255, 255);
-                SDL_Rect coreBeam = { 635, 360, 10, 140 + bobY };
-                SDL_RenderFillRect(renderer, &coreBeam);
-                SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
-                SDL_Rect innerBeam = { 638, 360, 4, 140 + bobY };
-                SDL_RenderFillRect(renderer, &innerBeam);
+                fill_rect(635, 360, 10, 140 + bobY, RGBA8(0, 220, 255));
+                fill_rect(638, 360, 4, 140 + bobY, RGBA8(255, 255, 255));
             } else if (beamColorType == 5) {
-                SDL_SetRenderDrawColor(renderer, 255, 240, 180, 255);
-                SDL_RenderDrawLine(renderer, 640 + bobX, 495 + bobY, 640, 360);
-                SDL_RenderDrawLine(renderer, 641 + bobX, 495 + bobY, 640, 360);
+                draw_line(640 + bobX, 495 + bobY, 640, 360, RGBA8(255, 240, 180));
+                draw_line(641 + bobX, 495 + bobY, 640, 360, RGBA8(255, 240, 180));
             } else if (beamColorType == 2 || beamColorType == 4 || beamColorType == 6) {
-                SDL_SetRenderDrawColor(renderer, 255, 190, 60, 255);
                 for (int s = -3; s <= 3; s++) {
-                    SDL_RenderDrawLine(renderer, 640 + bobX, 495 + bobY, 640 + (s * 22), 360 + ((s % 2) * 14));
+                    draw_line(640 + bobX, 495 + bobY, 640 + (s * 22), 360 + ((s % 2) * 14), RGBA8(255, 190, 60));
                 }
             } else if (beamColorType == 9 || beamColorType == 8 || beamColorType == 1 || beamColorType == 3) {
                 int jitter = (rand() % 18) - 9;
-                SDL_SetRenderDrawColor(renderer, 255, 175, 40, 255);
-                SDL_RenderDrawLine(renderer, 640 + bobX, 495 + bobY, 640 + jitter, 360 + (jitter / 2));
+                draw_line(640 + bobX, 495 + bobY, 640 + jitter, 360 + (jitter / 2), RGBA8(255, 175, 40));
             }
         }
 
         if (muzzleFlash > 0) {
-            if (curSlot->id == 10) SDL_SetRenderDrawColor(renderer, 60, 230, 255, 255);
-            else if (curSlot->id == 7) SDL_SetRenderDrawColor(renderer, 255, 110, 30, 255);
-            else SDL_SetRenderDrawColor(renderer, 255, 220, 80, 255);
-            SDL_Rect flash = { 640 - 40 + bobX, 455 + bobY, 80, 80 };
-            SDL_RenderFillRect(renderer, &flash);
+            Uint32 fCol = (curSlot->id == 10) ? RGBA8(60, 230, 255) : ((curSlot->id == 7) ? RGBA8(255, 110, 30) : RGBA8(255, 220, 80));
+            fill_rect(640 - 40 + bobX, 455 + bobY, 80, 80, fCol);
         }
 
-        SDL_SetRenderDrawColor(renderer, curWpn->r, curWpn->g, curWpn->b, 255);
-        SDL_Rect gunBody = { 640 - 28 + bobX, 515 + bobY, 56, 205 };
-        SDL_RenderFillRect(renderer, &gunBody);
+        // First-Person Weapon Viewmodels
+        fill_rect(640 - 28 + bobX, 515 + bobY, 56, 205, RGBA8(curWpn->r, curWpn->g, curWpn->b));
 
         if (curSlot->id == 9) {
-            int spinOffset = ((now / 40) % 2) * 6;
-            SDL_SetRenderDrawColor(renderer, 30, 34, 40, 255);
-            SDL_Rect bLeft = { 640 - 30 + bobX + spinOffset, 475 + bobY, 14, 180 };
-            SDL_Rect bRight = { 640 + 16 + bobX - spinOffset, 475 + bobY, 14, 180 };
-            SDL_Rect bCenter = { 640 - 7 + bobX, 468 + bobY, 14, 185 };
-            SDL_RenderFillRect(renderer, &bLeft);
-            SDL_RenderFillRect(renderer, &bRight);
-            SDL_RenderFillRect(renderer, &bCenter);
+            int spinOffset = ((nowMs / 40) % 2) * 6;
+            fill_rect(640 - 30 + bobX + spinOffset, 475 + bobY, 14, 180, RGBA8(30, 34, 40));
+            fill_rect(640 + 16 + bobX - spinOffset, 475 + bobY, 14, 180, RGBA8(30, 34, 40));
+            fill_rect(640 - 7 + bobX, 468 + bobY, 14, 185, RGBA8(30, 34, 40));
         } else if (curSlot->id == 10) {
-            SDL_SetRenderDrawColor(renderer, 0, 230, 255, 255);
-            SDL_Rect railL = { 640 - 20 + bobX, 475 + bobY, 8, 170 };
-            SDL_Rect railR = { 640 + 12 + bobX, 475 + bobY, 8, 170 };
-            SDL_RenderFillRect(renderer, &railL);
-            SDL_RenderFillRect(renderer, &railR);
+            fill_rect(640 - 20 + bobX, 475 + bobY, 8, 170, RGBA8(0, 230, 255));
+            fill_rect(640 + 12 + bobX, 475 + bobY, 8, 170, RGBA8(0, 230, 255));
         } else if (curSlot->id == 7) {
-            SDL_SetRenderDrawColor(renderer, 35, 42, 30, 255);
-            SDL_Rect drum = { 640 - 38 + bobX, 525 + bobY, 76, 80 };
-            SDL_Rect wideBore = { 640 - 20 + bobX, 485 + bobY, 40, 160 };
-            SDL_RenderFillRect(renderer, &drum);
-            SDL_RenderFillRect(renderer, &wideBore);
+            fill_rect(640 - 38 + bobX, 525 + bobY, 76, 80, RGBA8(35, 42, 30));
+            fill_rect(640 - 20 + bobX, 485 + bobY, 40, 160, RGBA8(35, 42, 30));
         } else if (curSlot->id == 5) {
-            SDL_SetRenderDrawColor(renderer, 30, 35, 32, 255);
-            SDL_Rect longBarrel = { 640 - 10 + bobX, 455 + bobY, 20, 200 };
-            SDL_Rect scope = { 640 + 14 + bobX, 495 + bobY, 18, 70 };
-            SDL_RenderFillRect(renderer, &longBarrel);
-            SDL_RenderFillRect(renderer, &scope);
+            fill_rect(640 - 10 + bobX, 455 + bobY, 20, 200, RGBA8(30, 35, 32));
+            fill_rect(640 + 14 + bobX, 495 + bobY, 18, 70, RGBA8(30, 35, 32));
         } else {
-            SDL_SetRenderDrawColor(renderer, 40, 44, 52, 255);
-            SDL_Rect gunBarrel = { 640 - 14 + bobX, 495 + bobY, 28, 160 };
-            SDL_RenderFillRect(renderer, &gunBarrel);
+            fill_rect(640 - 14 + bobX, 495 + bobY, 28, 160, RGBA8(40, 44, 52));
         }
 
-        SDL_SetRenderDrawColor(renderer, 80, 255, 120, 255);
-        SDL_RenderDrawLine(renderer, 628, 360, 636, 360);
-        SDL_RenderDrawLine(renderer, 644, 360, 652, 360);
-        SDL_RenderDrawLine(renderer, 640, 348, 640, 356);
-        SDL_RenderDrawLine(renderer, 640, 364, 640, 372);
+        // Crosshair
+        Uint32 chCol = RGBA8(80, 255, 120);
+        draw_line(628, 360, 636, 360, chCol);
+        draw_line(644, 360, 652, 360, chCol);
+        draw_line(640, 348, 640, 356, chCol);
+        draw_line(640, 364, 640, 372, chCol);
 
+        // Stand Purchase Prompt
         if (nearStandIdx != -1) {
             Prop *st = &props[nearStandIdx];
             char prompt[48];
@@ -920,144 +881,93 @@ int main(int argc, char *argv[]) {
                 canBuy = (cash >= st->cost);
             }
 
-            SDL_SetRenderDrawColor(renderer, 15, 18, 24, 210);
-            SDL_Rect pBg = { 640 - 195, 425, 390, 34 };
-            SDL_RenderFillRect(renderer, &pBg);
-            SDL_SetRenderDrawColor(renderer, canBuy ? 80 : 230, canBuy ? 255 : 80, 80, 255);
-            draw_text(renderer, 640 - 180, 434, 2, prompt);
+            fill_rect(640 - 195, 425, 390, 34, RGBA8(15, 18, 24));
+            draw_text(640 - 180, 434, 2, prompt, canBuy ? RGBA8(80, 255, 80) : RGBA8(230, 80, 80));
         }
 
+        // Top-Left Mini-Map Radar
         int mapOriginX = 24, mapOriginY = 24, cell = 6;
-        SDL_SetRenderDrawColor(renderer, 12, 15, 20, 220);
-        SDL_Rect mmBg = { mapOriginX - 4, mapOriginY - 4, MAP_W * cell + 8, MAP_H * cell + 8 };
-        SDL_RenderFillRect(renderer, &mmBg);
+        fill_rect(mapOriginX - 4, mapOriginY - 4, MAP_W * cell + 8, MAP_H * cell + 8, RGBA8(12, 15, 20));
 
         for (int mx = 0; mx < MAP_W; mx++) {
             for (int my = 0; my < MAP_H; my++) {
                 if (worldMap[mx][my] > 0) {
-                    if (worldMap[mx][my] == 4) SDL_SetRenderDrawColor(renderer, 50, 255, 80, 255);
-                    else SDL_SetRenderDrawColor(renderer, 75, 82, 95, 255);
-                    SDL_Rect wallCell = { mapOriginX + mx * cell, mapOriginY + my * cell, cell, cell };
-                    SDL_RenderFillRect(renderer, &wallCell);
+                    Uint32 wc = (worldMap[mx][my] == 4) ? RGBA8(50, 255, 80) : RGBA8(75, 82, 95);
+                    fill_rect(mapOriginX + mx * cell, mapOriginY + my * cell, cell, cell, wc);
                 }
             }
         }
         for (int i = 0; i < numProps; i++) {
             if (props[i].type >= 2 && props[i].type <= 4) {
-                if ((props[i].type == 2 || props[i].type == 3) && boughtWeaponThisLevel)
-                    SDL_SetRenderDrawColor(renderer, 110, 100, 60, 255);
-                else
-                    SDL_SetRenderDrawColor(renderer, 255, 210, 40, 255);
-                SDL_Rect stDot = { mapOriginX + (int)(props[i].x * cell) - 2, mapOriginY + (int)(props[i].y * cell) - 2, 5, 5 };
-                SDL_RenderFillRect(renderer, &stDot);
+                Uint32 sc = ((props[i].type == 2 || props[i].type == 3) && boughtWeaponThisLevel) ? RGBA8(110, 100, 60) : RGBA8(255, 210, 40);
+                fill_rect(mapOriginX + (int)(props[i].x * cell) - 2, mapOriginY + (int)(props[i].y * cell) - 2, 5, 5, sc);
             }
         }
-        SDL_SetRenderDrawColor(renderer, 50, 255, 90, 255);
-        SDL_Rect exDot = { mapOriginX + (int)((MAP_W - 3.5) * cell) - 3, mapOriginY + (int)((MAP_H - 3.5) * cell) - 3, 7, 7 };
-        SDL_RenderFillRect(renderer, &exDot);
+        fill_rect(mapOriginX + (int)((MAP_W - 3.5) * cell) - 3, mapOriginY + (int)((MAP_H - 3.5) * cell) - 3, 7, 7, RGBA8(50, 255, 90));
 
-        SDL_SetRenderDrawColor(renderer, 240, 50, 50, 255);
         for (int i = 0; i < numZombies; i++) {
             if (zombies[i].alive) {
-                SDL_Rect zDot = { mapOriginX + (int)(zombies[i].x * cell) - 1, mapOriginY + (int)(zombies[i].y * cell) - 1, 3, 3 };
-                SDL_RenderFillRect(renderer, &zDot);
+                fill_rect(mapOriginX + (int)(zombies[i].x * cell) - 1, mapOriginY + (int)(zombies[i].y * cell) - 1, 3, 3, RGBA8(240, 50, 50));
             }
         }
-        SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
         int pMapX = mapOriginX + (int)(posX * cell);
         int pMapY = mapOriginY + (int)(posY * cell);
-        SDL_Rect pDot = { pMapX - 2, pMapY - 2, 5, 5 };
-        SDL_RenderFillRect(renderer, &pDot);
-        SDL_RenderDrawLine(renderer, pMapX, pMapY, pMapX + (int)(dirX * 10), pMapY + (int)(dirY * 10));
+        fill_rect(pMapX - 2, pMapY - 2, 5, 5, RGBA8(255, 255, 255));
+        draw_line(pMapX, pMapY, pMapX + (int)(dirX * 10), pMapY + (int)(dirY * 10), RGBA8(255, 255, 255));
 
-        SDL_SetRenderDrawColor(renderer, 15, 18, 24, 215);
-        SDL_Rect blPanel = { 24, 595, 280, 102 };
-        SDL_RenderFillRect(renderer, &blPanel);
-
+        // Bottom-Left HUD
+        fill_rect(24, 595, 280, 102, RGBA8(15, 18, 24));
         char cashStr[32];
         snprintf(cashStr, sizeof(cashStr), "$%d   LVL %d", cash, level);
-        SDL_SetRenderDrawColor(renderer, 110, 245, 120, 255);
-        draw_text(renderer, 36, 605, 2, cashStr);
+        draw_text(36, 605, 2, cashStr, RGBA8(110, 245, 120));
 
-        SDL_SetRenderDrawColor(renderer, 35, 45, 60, 255);
-        SDL_Rect armBg = { 36, 630, 254, 12 };
-        SDL_RenderFillRect(renderer, &armBg);
-        SDL_SetRenderDrawColor(renderer, 55, 165, 255, 255);
-        SDL_Rect armFill = { 36, 630, (int)(254.0 * (armor / maxArmor)), 12 };
-        SDL_RenderFillRect(renderer, &armFill);
+        fill_rect(36, 630, 254, 12, RGBA8(35, 45, 60));
+        fill_rect(36, 630, (int)(254.0 * (armor / maxArmor)), 12, RGBA8(55, 165, 255));
 
-        SDL_SetRenderDrawColor(renderer, 50, 25, 25, 255);
-        SDL_Rect hpBg = { 36, 648, 254, 18 };
-        SDL_RenderFillRect(renderer, &hpBg);
-        SDL_SetRenderDrawColor(renderer, 225, 45, 55, 255);
-        SDL_Rect hpFill = { 36, 648, (int)(254.0 * (hp / maxHp)), 18 };
-        SDL_RenderFillRect(renderer, &hpFill);
+        fill_rect(36, 648, 254, 18, RGBA8(50, 25, 25));
+        fill_rect(36, 648, (int)(254.0 * (hp / maxHp)), 18, RGBA8(225, 45, 55));
 
         double progress = 1.0 - (distToExit / startDistToExit);
         if (progress < 0.0) progress = 0.0;
         if (progress > 1.0) progress = 1.0;
-        SDL_SetRenderDrawColor(renderer, 30, 45, 35, 255);
-        SDL_Rect distBg = { 36, 673, 254, 12 };
-        SDL_RenderFillRect(renderer, &distBg);
-        SDL_SetRenderDrawColor(renderer, 60, 235, 115, 255);
-        SDL_Rect distFill = { 36, 673, (int)(254.0 * progress), 12 };
-        SDL_RenderFillRect(renderer, &distFill);
+        fill_rect(36, 673, 254, 12, RGBA8(30, 45, 35));
+        fill_rect(36, 673, (int)(254.0 * progress), 12, RGBA8(60, 235, 115));
 
+        // Bottom-Right HUD
         if (dropNotifyTimer > 0.0) {
-            SDL_SetRenderDrawColor(renderer, 255, 220, 60, 255);
-            draw_text(renderer, 1030, 568, 2, "+$75  +20 AMMO");
+            draw_text(1030, 568, 2, "+$75  +20 AMMO", RGBA8(255, 220, 60));
         }
 
-        SDL_SetRenderDrawColor(renderer, 15, 18, 24, 215);
-        SDL_Rect brPanel = { 976, 595, 280, 102 };
-        SDL_RenderFillRect(renderer, &brPanel);
-
+        fill_rect(976, 595, 280, 102, RGBA8(15, 18, 24));
         char ammoStr[32];
+        Uint32 ammoCol = RGBA8(245, 245, 250);
         if (reloadTimer > 0.0) {
             snprintf(ammoStr, sizeof(ammoStr), "RELOADING");
-            SDL_SetRenderDrawColor(renderer, 255, 180, 50, 255);
+            ammoCol = RGBA8(255, 180, 50);
         } else if (curSlot->id == 0) {
             snprintf(ammoStr, sizeof(ammoStr), "%d / INF", curSlot->clip);
-            SDL_SetRenderDrawColor(renderer, 245, 245, 250, 255);
         } else {
             snprintf(ammoStr, sizeof(ammoStr), "%d / %d", curSlot->clip, curSlot->reserve);
-            SDL_SetRenderDrawColor(renderer, 245, 245, 250, 255);
         }
-        draw_text(renderer, 992, 608, 3, ammoStr);
+        draw_text(992, 608, 3, ammoStr, ammoCol);
 
         for (int s = 0; s < 2; s++) {
             int boxX = 992 + (s * 130);
-            SDL_SetRenderDrawColor(renderer, (activeSlot == s) ? 60 : 28, (activeSlot == s) ? 140 : 32, (activeSlot == s) ? 95 : 40, 255);
-            SDL_Rect slotBox = { boxX, 648, 122, 36 };
-            SDL_RenderFillRect(renderer, &slotBox);
-
-            SDL_SetRenderDrawColor(renderer, (activeSlot == s) ? 255 : 130, (activeSlot == s) ? 255 : 135, (activeSlot == s) ? 255 : 145, 255);
+            fill_rect(boxX, 648, 122, 36, (activeSlot == s) ? RGBA8(60, 140, 95) : RGBA8(28, 32, 40));
+            Uint32 txtCol = (activeSlot == s) ? RGBA8(255, 255, 255) : RGBA8(130, 135, 145);
             if (slots[s].id != -1) {
-                draw_text(renderer, boxX + 6, 659, 2, WEAPONS[slots[s].id].name);
+                draw_text(boxX + 6, 659, 2, WEAPONS[slots[s].id].name, txtCol);
             } else {
-                draw_text(renderer, boxX + 18, 659, 2, "EMPTY");
+                draw_text(boxX + 18, 659, 2, "EMPTY", txtCol);
             }
         }
 
-        if (explosionFlash > 0) {
-            SDL_SetRenderDrawColor(renderer, 255, 160, 40, 90);
-            SDL_Rect expTint = { 0, 0, 1280, 720 };
-            SDL_RenderDrawRect(renderer, &expTint);
-        }
+        if (explosionFlash > 0) draw_rect_outline(0, 0, SCREEN_W, SCREEN_H, 6, RGBA8(255, 160, 40));
+        if (hurtFlash > 0) draw_rect_outline(0, 0, SCREEN_W, SCREEN_H, 8, RGBA8(220, 25, 25));
 
-        if (hurtFlash > 0) {
-            SDL_SetRenderDrawColor(renderer, 200, 20, 20, 140);
-            SDL_Rect border = { 0, 0, 1280, 720 };
-            SDL_RenderDrawRect(renderer, &border);
-        }
-
-        SDL_RenderPresent(renderer);
+        framebufferEnd(&fb);
     }
 
-    free(pixels);
-    SDL_DestroyTexture(screenTex);
-    SDL_DestroyRenderer(renderer);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    framebufferClose(&fb);
     return 0;
 }
