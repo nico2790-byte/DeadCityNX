@@ -452,8 +452,9 @@ int main(int argc, char *argv[]) {
     padInitializeDefault(&pad);
 
     NWindow *win = nwindowGetDefault();
+    nwindowSetDimensions(win, SCREEN_W, SCREEN_H);
     Framebuffer fb;
-    framebufferCreate(&fb, win, SCREEN_W, SCREEN_H, PIXEL_FORMAT_RGBA_8888, 2);
+    if (R_FAILED(framebufferCreate(&fb, win, SCREEN_W, SCREEN_H, PIXEL_FORMAT_RGBA_8888, 2))) return 0;
     framebufferMakeLinear(&fb);
 
     generate_textures();
